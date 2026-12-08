@@ -13,6 +13,8 @@ import { supabase, BUCKETS } from './supabaseClient';
 import type {
   CallbackInput,
   CallbackRecord,
+  CallbackStatus,
+  EmailStatus,
   ClientOnboardingInput,
   CmsArticle,
   CmsBackend,
@@ -68,10 +70,20 @@ function mapSession(session: any): CmsSession | null {
   };
 }
 
+const docPublicUrl = (path: string) =>
+  supabase.storage.from(BUCKETS.documents).getPublicUrl(path).data.publicUrl;
+
 function mapDocument(row: any): CmsDocument {
-  const fileUrl = row.file_path
-    ? supabase.storage.from(BUCKETS.documents).getPublicUrl(row.file_path).data.publicUrl
-    : undefined;
+  const fileUrl = row.file_path ? docPublicUrl(row.file_path) : undefined;
+  const history = Array.isArray(row.file_history)
+    ? row.file_history.map((h: any) => ({
+        fileName: h.fileName ?? 'file',
+        fileType: h.fileType ?? undefined,
+        fileUrl: h.path ? docPublicUrl(h.path) : undefined,
+        uploadedBy: h.uploadedBy ?? 'Team',
+        uploadedAt: h.uploadedAt ?? row.created_at,
+      }))
+    : [];
   return {
     id: row.id,
     title: row.title,
@@ -81,8 +93,9 @@ function mapDocument(row: any): CmsDocument {
     fileType: row.file_type ?? undefined,
     fileUrl,
     uploadedBy: row.uploaded_by ?? 'Team',
-    uploadedAt: row.created_at,
+    uploadedAt: row.file_uploaded_at ?? row.created_at,
     seeded: row.seeded ?? false,
+    history,
   };
 }
 
@@ -392,6 +405,10 @@ class SupabaseBackend implements CmsBackend {
 
     let oldPath: string | undefined;
     if (input.file) {
+      // Raw row: we need the current storage path and the history so far.
+      const { data: row } = await supabase.from('documents').select('*').eq('id', input.id).single();
+      // `file_history` is undefined until the upload-history migration is applied.
+      const keepsHistory = !!row && row.file_history !== undefined;
       const fileType = input.file.type || 'application/octet-stream';
       const filePath = `docs/${uid()}-${safeName(input.file.name)}`;
       const { error: upErr } = await supabase.storage
@@ -401,8 +418,25 @@ class SupabaseBackend implements CmsBackend {
       patch.file_path = filePath;
       patch.file_name = input.file.name;
       patch.file_type = fileType;
-      // Remember the previous file so we can clean it up after the row updates.
-      if (current?.fileUrl) {
+      if (keepsHistory) {
+        // Keep the replaced file in storage and log it in the upload history.
+        const previous = Array.isArray(row.file_history) ? row.file_history : [];
+        patch.file_history = row.file_path
+          ? [
+              {
+                path: row.file_path,
+                fileName: row.file_name ?? 'file',
+                fileType: row.file_type ?? null,
+                uploadedBy: row.uploaded_by ?? 'Team',
+                uploadedAt: row.file_uploaded_at ?? row.created_at,
+              },
+              ...previous,
+            ]
+          : previous;
+        patch.file_uploaded_at = new Date().toISOString();
+        patch.uploaded_by = this.session?.user.name ?? 'Team';
+      } else if (current?.fileUrl) {
+        // No history column yet — old behaviour: clean up the replaced file.
         const marker = `/${BUCKETS.documents}/`;
         const idx = current.fileUrl.indexOf(marker);
         if (idx >= 0) oldPath = decodeURIComponent(current.fileUrl.slice(idx + marker.length));
@@ -443,16 +477,17 @@ class SupabaseBackend implements CmsBackend {
 
   async deleteDocument(id: string) {
     const doc = this.documents.find((d) => d.id === id);
+    // Raw row first: storage paths of the current file and every earlier version.
+    const { data: row } = await supabase.from('documents').select('*').eq('id', id).single();
     const { error } = await supabase.from('documents').delete().eq('id', id);
     if (error) throw new Error(error.message);
-    // Best-effort storage cleanup (derive path from public URL).
-    if (doc?.fileUrl) {
-      const marker = `/${BUCKETS.documents}/`;
-      const idx = doc.fileUrl.indexOf(marker);
-      if (idx >= 0) {
-        const path = decodeURIComponent(doc.fileUrl.slice(idx + marker.length));
-        await supabase.storage.from(BUCKETS.documents).remove([path]);
-      }
+    // Best-effort storage cleanup.
+    const paths: string[] = [
+      row?.file_path,
+      ...(Array.isArray(row?.file_history) ? row.file_history.map((h: any) => h?.path) : []),
+    ].filter((p): p is string => typeof p === 'string' && p.length > 0);
+    if (paths.length > 0) {
+      await supabase.storage.from(BUCKETS.documents).remove(paths);
     }
     await this.audit({
       action: 'delete',
@@ -703,7 +738,11 @@ class SupabaseBackend implements CmsBackend {
   }
 
   async submitCallback(input: CallbackInput) {
-    const { error } = await supabase.from('callbacks').insert({
+    // Client-side id: the public can insert but not read back, and we need the
+    // id to record the email outcome afterwards.
+    const id = uid();
+    const fields = {
+      id,
       name: input.name,
       mobile: input.mobile,
       email: input.email,
@@ -711,7 +750,12 @@ class SupabaseBackend implements CmsBackend {
       visitor_type: input.visitorType ?? null,
       city: input.city ?? null,
       message: input.message ?? null,
-    });
+    };
+    let { error } = await supabase.from('callbacks').insert({ ...fields, email_status: 'pending' });
+    if (error && /email_status/i.test(error.message)) {
+      // Database not migrated yet (no email_status column) — never lose the enquiry.
+      ({ error } = await supabase.from('callbacks').insert(fields));
+    }
     if (error) throw new Error(error.message);
 
     // Fire the email notification. Non-fatal: the enquiry is already stored.
@@ -728,10 +772,45 @@ class SupabaseBackend implements CmsBackend {
           message: input.message,
         },
       });
+      await this.recordCallbackEmail(id, 'sent');
     } catch (err) {
       // Enquiry is safe in the DB even if the email fails.
       console.warn('Callback email not sent:', err);
+      await this.recordCallbackEmail(id, 'failed', err instanceof Error ? err.message : String(err));
     }
+  }
+
+  private async recordCallbackEmail(id: string, status: EmailStatus, message?: string) {
+    const { error } = await supabase.rpc('set_callback_email_status', {
+      p_id: id,
+      p_status: status,
+      p_error: message ?? null,
+    });
+    if (error) console.warn('Could not record callback email status:', error.message);
+  }
+
+  async setCallbackStatus(id: string, status: CallbackStatus) {
+    const converting = status === 'lead';
+    const { data, error } = await supabase
+      .from('callbacks')
+      .update({
+        status,
+        converted_at: converting ? new Date().toISOString() : null,
+        converted_by: converting ? (this.session?.user.name ?? 'Team') : null,
+      })
+      .eq('id', id)
+      .select('name')
+      .single();
+    if (error) throw new Error(error.message);
+    await this.audit({
+      action: 'update',
+      entity: 'callback',
+      entityId: id,
+      summary: converting
+        ? `Converted enquiry from ${data?.name ?? 'unknown'} to a qualified lead`
+        : `Moved lead ${data?.name ?? 'unknown'} back to enquiries`,
+      details: { status },
+    });
   }
 
   async listCallbacks(): Promise<CallbackRecord[]> {
@@ -750,6 +829,11 @@ class SupabaseBackend implements CmsBackend {
       city: r.city ?? undefined,
       message: r.message ?? undefined,
       createdAt: r.created_at,
+      status: r.status === 'lead' ? 'lead' : 'new',
+      emailStatus: r.email_status ?? undefined,
+      emailError: r.email_error ?? undefined,
+      convertedAt: r.converted_at ?? undefined,
+      convertedBy: r.converted_by ?? undefined,
     }));
   }
 

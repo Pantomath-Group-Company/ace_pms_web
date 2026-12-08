@@ -26,6 +26,8 @@ import {
   Upload,
   RotateCcw,
   Trophy,
+  UserCheck,
+  Undo2,
   Award,
   History,
   UserMinus,
@@ -62,6 +64,7 @@ import {
   type ArticleKind,
   type OnboardingRecord,
   type CallbackRecord,
+  type CallbackStatus,
   type TeamUser,
   type TeamRole,
   type AuditLogEntry,
@@ -315,6 +318,7 @@ const IconBtn: FC<{ onClick: () => void; title: string; danger?: boolean; childr
 const DocList: FC<{ category: DocCategory; search: string }> = ({ category, search }) => {
   const docs = useCmsDocuments();
   const [editing, setEditing] = useState<CmsDocument | null>(null);
+  const [historyId, setHistoryId] = useState<string | null>(null);
   const q = search.trim().toLowerCase();
   const rows = docs.filter(
     (d) => d.category === category && (!q || d.title.toLowerCase().includes(q)),
@@ -340,7 +344,7 @@ const DocList: FC<{ category: DocCategory; search: string }> = ({ category, sear
                   <Download className="w-4 h-4" />
                 </a>
               )}
-              <IconBtn onClick={() => setEditing(d)} title="Edit">
+              <IconBtn onClick={() => setEditing(d)} title="Edit / replace file">
                 <Pencil className="w-4 h-4" />
               </IconBtn>
               <IconBtn onClick={() => cms.deleteDocument(d.id)} title="Delete" danger>
@@ -348,7 +352,57 @@ const DocList: FC<{ category: DocCategory; search: string }> = ({ category, sear
               </IconBtn>
             </>
           }
-        />
+        >
+          <p className="text-xs text-slate-500 font-light mt-1.5">
+            {d.fileName ? (
+              <>
+                <span className="font-semibold text-slate-600">Latest file:</span> {d.fileName} · uploaded by{' '}
+                {d.uploadedBy}
+              </>
+            ) : (
+              'No file uploaded yet.'
+            )}
+          </p>
+          {(d.history?.length ?? 0) > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={() => setHistoryId(historyId === d.id ? null : d.id)}
+                aria-expanded={historyId === d.id}
+                className="mt-2 inline-flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-accent-600 hover:text-accent-700"
+              >
+                <History className="w-3.5 h-3.5" />
+                Upload history ({d.history!.length})
+                <ChevronDown className={`w-3.5 h-3.5 transition-transform ${historyId === d.id ? 'rotate-180' : ''}`} />
+              </button>
+              {historyId === d.id && (
+                <ul className="mt-2 rounded-lg border border-slate-200 divide-y divide-slate-100">
+                  {d.history!.map((h, i) => (
+                    <li key={`${h.uploadedAt}-${i}`} className="flex items-center justify-between gap-3 px-3 py-2">
+                      <div className="min-w-0">
+                        <p className="text-xs text-slate-700 truncate">{h.fileName}</p>
+                        <p className="text-[11px] text-slate-400">
+                          {fmtDate(h.uploadedAt)} · {h.uploadedBy} · replaced
+                        </p>
+                      </div>
+                      {h.fileUrl && (
+                        <a
+                          href={h.fileUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="p-1.5 rounded-lg text-ink-600 hover:bg-slate-50 shrink-0"
+                          title="Open this earlier version"
+                        >
+                          <Download className="w-4 h-4" />
+                        </a>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </>
+          )}
+        </Row>
       ))}
       {editing && <EditDocument doc={editing} onClose={() => setEditing(null)} />}
     </>
@@ -1197,9 +1251,31 @@ const OnboardingList: FC<{ search: string }> = ({ search }) => {
 /* Enquiries (Request-a-callback submissions)                         */
 /* ------------------------------------------------------------------ */
 
+const EMAIL_BADGE: Record<string, { label: string; cls: string }> = {
+  sent: { label: 'Email sent', cls: 'text-emerald-700 bg-emerald-50 border-emerald-100' },
+  failed: { label: 'Email failed', cls: 'text-rose-700 bg-rose-50 border-rose-100' },
+  pending: { label: 'Email pending', cls: 'text-amber-700 bg-amber-50 border-amber-100' },
+  unknown: { label: 'Email status n/a', cls: 'text-slate-500 bg-slate-50 border-slate-200' },
+};
+
+const EmailBadge: FC<{ r: CallbackRecord }> = ({ r }) => {
+  const b = EMAIL_BADGE[r.emailStatus ?? 'unknown'];
+  return (
+    <span
+      title={r.emailStatus === 'failed' && r.emailError ? r.emailError : b.label}
+      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${b.cls}`}
+    >
+      {b.label}
+    </span>
+  );
+};
+
 const CallbackList: FC<{ search: string }> = ({ search }) => {
+  const showToast = useToast();
   const [rows, setRows] = useState<CallbackRecord[] | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [tab, setTab] = useState<CallbackStatus>('new');
 
   useEffect(() => {
     let active = true;
@@ -1209,8 +1285,23 @@ const CallbackList: FC<{ search: string }> = ({ search }) => {
     };
   }, []);
 
+  const move = async (r: CallbackRecord, status: CallbackStatus) => {
+    if (busyId) return;
+    if (status === 'new' && !window.confirm(`Move ${r.name} back to Enquiries?`)) return;
+    setBusyId(r.id);
+    try {
+      await cms.setCallbackStatus(r.id, status);
+      setRows(await cms.listCallbacks());
+      showToast(status === 'lead' ? `${r.name} converted to a qualified lead.` : `${r.name} moved back to Enquiries.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not update the enquiry.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const q = search.trim().toLowerCase();
-  const filtered = useMemo(
+  const matches = useMemo(
     () =>
       (rows ?? []).filter(
         (r) =>
@@ -1222,34 +1313,115 @@ const CallbackList: FC<{ search: string }> = ({ search }) => {
       ),
     [rows, q],
   );
+  const counts = {
+    new: matches.filter((r) => r.status !== 'lead').length,
+    lead: matches.filter((r) => r.status === 'lead').length,
+  };
+  const filtered = matches.filter((r) => (tab === 'lead' ? r.status === 'lead' : r.status !== 'lead'));
 
-  if (rows === null) return <Empty label="Loading…" />;
-  if (filtered.length === 0) return <Empty label="No callback enquiries yet." />;
+  const tabs: Array<{ key: CallbackStatus; label: string }> = [
+    { key: 'new', label: 'Enquiries' },
+    { key: 'lead', label: 'Leads' },
+  ];
 
   return (
     <>
-      {filtered.map((r) => (
-        <Row
-          key={r.id}
-          title={r.name}
-          tag={r.visitorType || 'Enquiry'}
-          date={fmtDate(r.createdAt)}
-          actions={
-            <IconBtn onClick={() => setOpenId(openId === r.id ? null : r.id)} title="Details">
-              <ChevronDown className={`w-4 h-4 transition-transform ${openId === r.id ? 'rotate-180' : ''}`} />
-            </IconBtn>
-          }
-        >
-          <p className="text-xs text-slate-500 font-light mt-1.5">
-            {r.email} · {r.mobile}
-            {r.city ? ` · ${r.city}` : ''}
-            {r.corpus ? ` · ${r.corpus}` : ''}
-          </p>
-          {openId === r.id && r.message && (
-            <p className="text-xs text-slate-500 italic mt-2">“{r.message}”</p>
-          )}
-        </Row>
-      ))}
+      <div role="tablist" className="flex gap-1 px-5 pt-3 border-b border-slate-100">
+        {tabs.map((t) => (
+          <button
+            key={t.key}
+            type="button"
+            role="tab"
+            aria-selected={tab === t.key}
+            onClick={() => {
+              setTab(t.key);
+              setOpenId(null);
+            }}
+            className={`-mb-px px-4 py-2.5 text-[11px] font-bold uppercase tracking-wider border-b-2 transition ${
+              tab === t.key
+                ? 'border-accent-500 text-accent-700'
+                : 'border-transparent text-slate-400 hover:text-slate-600'
+            }`}
+          >
+            {t.label}
+            {rows !== null && (
+              <span
+                className={`ml-2 rounded-full px-1.5 py-0.5 text-[10px] ${
+                  tab === t.key ? 'bg-accent-50 text-accent-700' : 'bg-slate-100 text-slate-500'
+                }`}
+              >
+                {counts[t.key]}
+              </span>
+            )}
+          </button>
+        ))}
+      </div>
+
+      {rows === null ? (
+        <Empty label="Loading…" />
+      ) : filtered.length === 0 ? (
+        <Empty label={tab === 'lead' ? 'No qualified leads yet. Convert an enquiry to see it here.' : 'No callback enquiries yet.'} />
+      ) : (
+        filtered.map((r) => {
+          const busy = busyId === r.id;
+          return (
+            <Row
+              key={r.id}
+              title={r.name}
+              tag={r.visitorType || 'Enquiry'}
+              date={fmtDate(r.createdAt)}
+              actions={
+                <>
+                  {tab === 'new' ? (
+                    <button
+                      type="button"
+                      onClick={() => move(r, 'lead')}
+                      disabled={busy}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-accent-500 hover:bg-accent-600 disabled:opacity-50 px-3 py-2 text-[11px] font-bold uppercase tracking-wider text-white"
+                      title="Mark as a qualified lead"
+                    >
+                      {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UserCheck className="w-3.5 h-3.5" />}
+                      <span className="hidden sm:inline">Convert to Lead</span>
+                    </button>
+                  ) : (
+                    <IconBtn onClick={() => move(r, 'new')} title="Move back to Enquiries">
+                      {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Undo2 className="w-4 h-4" />}
+                    </IconBtn>
+                  )}
+                  <IconBtn onClick={() => setOpenId(openId === r.id ? null : r.id)} title="Details">
+                    <ChevronDown className={`w-4 h-4 transition-transform ${openId === r.id ? 'rotate-180' : ''}`} />
+                  </IconBtn>
+                </>
+              }
+            >
+              <p className="text-xs text-slate-500 font-light mt-1.5">
+                {r.email} · {r.mobile}
+                {r.city ? ` · ${r.city}` : ''}
+                {r.corpus ? ` · ${r.corpus}` : ''}
+              </p>
+              <div className="flex flex-wrap items-center gap-2 mt-2">
+                <EmailBadge r={r} />
+                {r.status === 'lead' && r.convertedAt && (
+                  <span className="text-[11px] text-slate-400">
+                    Converted{r.convertedBy ? ` by ${r.convertedBy}` : ''} on {fmtDate(r.convertedAt)}
+                  </span>
+                )}
+              </div>
+              {openId === r.id && (
+                <div className="mt-2 space-y-1">
+                  {r.message && <p className="text-xs text-slate-500 italic">“{r.message}”</p>}
+                  {r.emailStatus === 'failed' && r.emailError && (
+                    <p className="text-[11px] text-rose-600">Email error: {r.emailError}</p>
+                  )}
+                  {!r.message && !(r.emailStatus === 'failed' && r.emailError) && (
+                    <p className="text-[11px] text-slate-400 italic">No message.</p>
+                  )}
+                </div>
+              )}
+            </Row>
+          );
+        })
+      )}
     </>
   );
 };
@@ -1564,6 +1736,7 @@ const ENTITY_LABELS: Record<string, string> = {
   strategy_nav: 'Strategy NAV',
   strategy_performance: 'Performance',
   strategy_note: 'Track Record',
+  callback: 'Enquiry',
   user: 'User',
 };
 
