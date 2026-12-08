@@ -19,6 +19,11 @@ create table if not exists public.documents (
   created_at  timestamptz not null default now()
 );
 
+-- Upload history: earlier files replaced by the current one are kept in Storage
+-- and listed here, newest first: [{ path, fileName, fileType, uploadedBy, uploadedAt }].
+alter table public.documents add column if not exists file_history     jsonb not null default '[]'::jsonb;
+alter table public.documents add column if not exists file_uploaded_at timestamptz;
+
 create table if not exists public.articles (
   id           uuid primary key default gen_random_uuid(),
   kind         text not null default 'Article',   -- Article | Blog | Media
@@ -101,7 +106,7 @@ create table if not exists public.audit_logs (
   actor_email text not null,
   actor_name  text,
   action      text not null,      -- create | update | delete | upload | reset
-  entity      text not null,      -- document | article | strategy_nav | strategy_performance | strategy_note | user
+  entity      text not null,      -- document | article | strategy_nav | strategy_performance | strategy_note | user | callback
   entity_id   text,
   summary     text not null,
   details     jsonb,
@@ -200,6 +205,34 @@ create policy "callbacks public insert" on public.callbacks for insert to anon, 
 
 drop policy if exists "callbacks team read" on public.callbacks;
 create policy "callbacks team read" on public.callbacks for select to authenticated using (true);
+
+-- Enquiry → Lead pipeline and notification-email status (Console → Enquiries).
+--   status:       'new' (enquiry) | 'lead' (converted to a qualified lead)
+--   email_status: 'pending' | 'sent' | 'failed' (null = submitted before tracking)
+alter table public.callbacks add column if not exists email_status text;
+alter table public.callbacks add column if not exists email_error  text;
+alter table public.callbacks add column if not exists converted_at timestamptz;
+alter table public.callbacks add column if not exists converted_by text;
+
+drop policy if exists "callbacks team update" on public.callbacks;
+create policy "callbacks team update" on public.callbacks for update to authenticated using (true) with check (true);
+
+-- The public form can't read or update rows, so it reports the email outcome
+-- through this function. It only touches rows still 'pending'.
+create or replace function public.set_callback_email_status(p_id uuid, p_status text, p_error text default null)
+returns void
+language sql
+security definer
+set search_path = public
+as $$
+  update public.callbacks
+     set email_status = p_status,
+         email_error  = left(p_error, 500)
+   where id = p_id
+     and email_status = 'pending'
+     and p_status in ('sent', 'failed');
+$$;
+grant execute on function public.set_callback_email_status(uuid, text, text) to anon, authenticated;
 
 -- ---------------------------------------------------------------------------
 -- Storage buckets

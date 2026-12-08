@@ -3,10 +3,13 @@ import { Mail, Phone, MapPin, Scale, ArrowUpRight } from 'lucide-react';
 import { CONTACT, REGULATORY, STRATEGIES } from '../data/content';
 import { useTopMonthlyStrategyId } from '../lib/topPerformer';
 import { useAsOnDate, applyAsOn } from '../lib/asOn';
+import { useComplianceDocUrl } from '../lib/complianceDocs';
 
 export const Footer = () => {
   const topStrategyId = useTopMonthlyStrategyId();
   const asOn = useAsOnDate();
+  // Latest file uploaded in Console → Compliance → Investor Grievance.
+  const grievanceUrl = useComplianceDocUrl('Investor Grievance', REGULATORY.links.investorGrievance);
   return (
     <footer className="bg-ink-900 text-ink-100/70 border-t border-ink-800 pt-16 pb-12 font-sans overflow-hidden">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
@@ -163,7 +166,7 @@ export const Footer = () => {
                 SEBI Master Circular
               </a>
               <a
-                href={REGULATORY.links.investorGrievance}
+                href={grievanceUrl}
                 target="_blank"
                 rel="noreferrer"
                 className="hover:text-ink-100 transition"

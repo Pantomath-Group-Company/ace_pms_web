@@ -49,6 +49,16 @@ export interface CmsSession {
   token: string;
 }
 
+/** A file previously attached to a document, kept when it was replaced. */
+export interface DocumentFileVersion {
+  fileName: string;
+  fileType?: string;
+  /** Download link; absent in mock mode (old files aren't kept in localStorage). */
+  fileUrl?: string;
+  uploadedBy: string;
+  uploadedAt: string; // ISO timestamp
+}
+
 /** A downloadable document surfaced on the Resources page. */
 export interface CmsDocument {
   id: string;
@@ -67,6 +77,11 @@ export interface CmsDocument {
   uploadedAt: string; // ISO timestamp
   /** Seeded placeholder from the original site copy (no real file attached). */
   seeded?: boolean;
+  /**
+   * Earlier files replaced by the current one, newest first (Console only —
+   * the public site always serves the current file).
+   */
+  history?: DocumentFileVersion[];
 }
 
 /** An article / blog / media item surfaced on the Insights page. */
@@ -199,9 +214,20 @@ export interface CallbackInput {
   message?: string;
 }
 
+/** 'new' = still an enquiry; 'lead' = converted to a qualified lead. */
+export type CallbackStatus = 'new' | 'lead';
+
+/** Outcome of the desk notification email; undefined = submitted before tracking. */
+export type EmailStatus = 'pending' | 'sent' | 'failed';
+
 export interface CallbackRecord extends CallbackInput {
   id: string;
   createdAt: string;
+  status: CallbackStatus;
+  emailStatus?: EmailStatus;
+  emailError?: string;
+  convertedAt?: string;
+  convertedBy?: string;
 }
 
 /** A team member account (Access screen). */
@@ -271,6 +297,7 @@ export type AuditEntity =
   | 'strategy_nav'
   | 'strategy_performance'
   | 'strategy_note'
+  | 'callback'
   | 'user';
 
 /** One immutable record of a change made from the Console (System Admin only). */
@@ -347,6 +374,8 @@ export interface CmsBackend {
   submitCallback(input: CallbackInput): Promise<void>;
   /** Team: read callback enquiries. */
   listCallbacks(): Promise<CallbackRecord[]>;
+  /** Team: move an enquiry to Leads ('lead') or back to Enquiries ('new'). */
+  setCallbackStatus(id: string, status: CallbackStatus): Promise<void>;
 
   /** Team: read onboarding submissions and mint short-lived file links. */
   listOnboarding(): Promise<OnboardingRecord[]>;

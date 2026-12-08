@@ -16,6 +16,7 @@ import { RESOURCES, INSIGHT_PLACEHOLDERS, STRATEGIES } from '../../data/content'
 import type {
   CallbackInput,
   CallbackRecord,
+  CallbackStatus,
   ClientOnboardingInput,
   CmsArticle,
   CmsBackend,
@@ -321,8 +322,24 @@ class MockBackend implements CmsBackend {
     const current = this.documents.find((d) => d.id === input.id);
     if (!current) throw new Error('Document not found.');
     const fileUrl = input.file ? await fileToDataUrl(input.file) : current.fileUrl;
+    // Upload history: metadata only — old data URLs would blow the localStorage quota.
+    const history =
+      input.file && current.fileName
+        ? [
+            {
+              fileName: current.fileName,
+              fileType: current.fileType,
+              uploadedBy: current.uploadedBy,
+              uploadedAt: current.uploadedAt,
+            },
+            ...(current.history ?? []),
+          ]
+        : current.history;
     const updated: CmsDocument = {
       ...current,
+      history,
+      uploadedBy: input.file ? (this.session?.user.name ?? 'Unknown') : current.uploadedBy,
+      uploadedAt: input.file ? nowIso() : current.uploadedAt,
       title: input.title,
       strategy: input.strategy,
       fileName: input.file?.name ?? current.fileName,
@@ -548,12 +565,52 @@ class MockBackend implements CmsBackend {
 
   async submitCallback(input: CallbackInput) {
     const existing = read<CallbackRecord[]>('acepms_cms_callbacks') ?? [];
-    const record: CallbackRecord = { id: uid(), ...input, createdAt: nowIso() };
+    // Mock mode sends no email, so the status is recorded as failed.
+    const record: CallbackRecord = {
+      id: uid(),
+      ...input,
+      createdAt: nowIso(),
+      status: 'new',
+      emailStatus: 'failed',
+      emailError: 'Email is not sent in mock mode.',
+    };
     write('acepms_cms_callbacks', [record, ...existing]);
   }
 
   async listCallbacks(): Promise<CallbackRecord[]> {
-    return read<CallbackRecord[]>('acepms_cms_callbacks') ?? [];
+    return (read<CallbackRecord[]>('acepms_cms_callbacks') ?? []).map((r) => ({
+      ...r,
+      status: r.status === 'lead' ? 'lead' : 'new',
+    }));
+  }
+
+  async setCallbackStatus(id: string, status: CallbackStatus) {
+    const rows = await this.listCallbacks();
+    const target = rows.find((r) => r.id === id);
+    if (!target) throw new Error('Enquiry not found.');
+    const converting = status === 'lead';
+    write(
+      'acepms_cms_callbacks',
+      rows.map((r) =>
+        r.id === id
+          ? {
+              ...r,
+              status,
+              convertedAt: converting ? nowIso() : undefined,
+              convertedBy: converting ? (this.session?.user.name ?? 'Team') : undefined,
+            }
+          : r,
+      ),
+    );
+    this.audit({
+      action: 'update',
+      entity: 'callback',
+      entityId: id,
+      summary: converting
+        ? `Converted enquiry from ${target.name} to a qualified lead`
+        : `Moved lead ${target.name} back to enquiries`,
+      details: { status },
+    });
   }
 
   async listOnboarding(): Promise<OnboardingRecord[]> {
